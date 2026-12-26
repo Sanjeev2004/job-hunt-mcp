@@ -21,6 +21,7 @@ import os
 import re
 import sqlite3
 import struct
+import threading
 import time
 import uuid
 from collections import Counter
@@ -32,7 +33,7 @@ MAX_NAME = 200
 MAX_OBJECT = 500
 MAX_TAGS = 20
 EMBED_DIM = 128
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _EMBED_STRUCT = struct.Struct(f"<{EMBED_DIM}f")
 _SYNONYMS = {
     "works_at": "works at job employer company workplace",
@@ -118,9 +119,12 @@ class MemoryStore:
         self.db_path = Path(db_path).expanduser() if db_path else default_db_path()
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.fts_available = self._init_schema()
 
@@ -157,6 +161,10 @@ class MemoryStore:
             CREATE TABLE IF NOT EXISTS fact_embeddings(
               fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
               embedding BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS idempotency_keys(
+              key TEXT PRIMARY KEY,
+              response_json TEXT NOT NULL,
+              created_at REAL NOT NULL);
             """
         )
         c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -236,7 +244,8 @@ class MemoryStore:
     def add_fact(self, subject, predicate, object_text, namespace="default",
                  source="cli", confidence=0.9, tags=None, episode_id=None,
                  untrusted=False, supersede_existing=True,
-                 object_is_entity=False, valid_from=None) -> dict:
+                 object_is_entity=False, valid_from=None,
+                 idempotency_key: str | None = None) -> dict:
         subject = self._validate(subject, "subject", MAX_NAME)
         predicate = self._validate(predicate, "predicate", 100).lower().replace(" ", "_")
         object_text = self._validate(object_text, "object", MAX_OBJECT)
@@ -249,61 +258,82 @@ class MemoryStore:
         tags = list(tags or [])[:MAX_TAGS]
         if any(len(str(t)) > 50 for t in tags):
             raise ValueError("tag exceeds 50 characters")
-        now = valid_from if valid_from is not None else _now()
-        sid = self._entity(namespace, subject)
-        oid = self._entity(namespace, object_text) if object_is_entity else None
+        with self._lock:
+            if idempotency_key:
+                idem = self.conn.execute(
+                    "SELECT response_json FROM idempotency_keys WHERE key=?",
+                    (idempotency_key,),
+                ).fetchone()
+                if idem:
+                    cached = json.loads(idem["response_json"])
+                    cached["replayed"] = True
+                    return cached
+            now = valid_from if valid_from is not None else _now()
+            sid = self._entity(namespace, subject)
+            oid = self._entity(namespace, object_text) if object_is_entity else None
 
-        # Dedupe: identical currently-valid fact already stored.
-        existing = self.conn.execute(
-            "SELECT id FROM facts WHERE namespace=? AND subject_id=? AND predicate=?"
-            " AND lower(object_text)=lower(?) AND valid_to IS NULL AND deleted_at IS NULL",
-            (namespace, sid, predicate, object_text),
-        ).fetchone()
-        if existing:
-            self.conn.commit()
-            return {"fact_id": existing["id"], "deduplicated": True, "superseded": []}
-
-        fact_id = uuid.uuid4().hex
-        superseded: list[str] = []
-        if supersede_existing:
-            old = self.conn.execute(
+            # Dedupe: identical currently-valid fact already stored.
+            existing = self.conn.execute(
                 "SELECT id FROM facts WHERE namespace=? AND subject_id=? AND predicate=?"
-                " AND valid_to IS NULL AND deleted_at IS NULL",
-                (namespace, sid, predicate),
-            ).fetchall()
-            for r in old:
-                self.conn.execute(
-                    "UPDATE facts SET valid_to=?, superseded_by=? WHERE id=?",
-                    (now, fact_id, r["id"]),
-                )
-                superseded.append(r["id"])
-                self._audit(namespace, "supersede", "fact", r["id"], source,
-                            f"superseded by {fact_id}")
-        self.conn.execute(
-            "INSERT INTO facts(id,namespace,subject_id,predicate,object_text,"
-            "object_entity_id,valid_from,created_at,source,episode_id,confidence,"
-            "tags,untrusted) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (fact_id, namespace, sid, predicate, object_text, oid, now, now,
-             source, episode_id, float(confidence), json.dumps(tags),
-             1 if untrusted else 0),
-        )
-        fact_text = _fact_text(subject, predicate, object_text, tags)
-        self.conn.execute(
-            "INSERT INTO fact_embeddings(fact_id,embedding) VALUES(?,?)",
-            (fact_id, _pack_embedding(hashed_embedding(fact_text))),
-        )
-        if self.fts_available:
+                " AND lower(object_text)=lower(?) AND valid_to IS NULL AND deleted_at IS NULL",
+                (namespace, sid, predicate, object_text),
+            ).fetchone()
+            if existing:
+                out = {"fact_id": existing["id"], "deduplicated": True, "superseded": []}
+                if idempotency_key:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO idempotency_keys(key,response_json,created_at) VALUES(?,?,?)",
+                        (idempotency_key, json.dumps(out), _now()),
+                    )
+                self.conn.commit()
+                return out
+
+            fact_id = uuid.uuid4().hex
+            superseded: list[str] = []
+            if supersede_existing:
+                old = self.conn.execute(
+                    "SELECT id FROM facts WHERE namespace=? AND subject_id=? AND predicate=?"
+                    " AND valid_to IS NULL AND deleted_at IS NULL",
+                    (namespace, sid, predicate),
+                ).fetchall()
+                for r in old:
+                    self.conn.execute(
+                        "UPDATE facts SET valid_to=?, superseded_by=? WHERE id=?",
+                        (now, fact_id, r["id"]),
+                    )
+                    superseded.append(r["id"])
+                    self._audit(namespace, "supersede", "fact", r["id"], source,
+                                f"superseded by {fact_id}")
             self.conn.execute(
-                "INSERT INTO facts_fts(fact_id,content) VALUES(?,?)",
-                (fact_id, f"{subject} {predicate} {object_text} {' '.join(map(str,tags))}"),
+                "INSERT INTO facts(id,namespace,subject_id,predicate,object_text,"
+                "object_entity_id,valid_from,created_at,source,episode_id,confidence,"
+                "tags,untrusted) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fact_id, namespace, sid, predicate, object_text, oid, now, now,
+                 source, episode_id, float(confidence), json.dumps(tags),
+                 1 if untrusted else 0),
             )
-        self._audit(namespace, "add_fact", "fact", fact_id, source,
-                    f"{subject} {predicate} {object_text}")
-        self.conn.commit()
-        out = {"fact_id": fact_id, "deduplicated": False, "superseded": superseded}
-        if redacted:
-            out["secrets_redacted"] = redacted
-        return out
+            fact_text = _fact_text(subject, predicate, object_text, tags)
+            self.conn.execute(
+                "INSERT INTO fact_embeddings(fact_id,embedding) VALUES(?,?)",
+                (fact_id, _pack_embedding(hashed_embedding(fact_text))),
+            )
+            if self.fts_available:
+                self.conn.execute(
+                    "INSERT INTO facts_fts(fact_id,content) VALUES(?,?)",
+                    (fact_id, f"{subject} {predicate} {object_text} {' '.join(map(str,tags))}"),
+                )
+            self._audit(namespace, "add_fact", "fact", fact_id, source,
+                        f"{subject} {predicate} {object_text}")
+            out = {"fact_id": fact_id, "deduplicated": False, "superseded": superseded}
+            if redacted:
+                out["secrets_redacted"] = redacted
+            if idempotency_key:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO idempotency_keys(key,response_json,created_at) VALUES(?,?,?)",
+                    (idempotency_key, json.dumps(out), _now()),
+                )
+            self.conn.commit()
+            return out
 
     def add_episode(self, text, namespace="default", source="cli", tags=None) -> dict:
         text = self._validate(text, "text", MAX_TEXT)
@@ -383,15 +413,19 @@ class MemoryStore:
         rows = self.conn.execute(self._FACT_SELECT + where, (namespace,)).fetchall()
         if not rows:
             return []
-        # Candidate prefilter for large stores via FTS5; small stores scan
-        # all facts so semantic/graph signals are never prefiltered away.
-        if self.fts_available and len(rows) > 5000:
+        # Adaptive FTS5 candidate prefilter: kicks in above 200 facts to avoid
+        # linear BM25 tokenization over large namespaces, while falling back to
+        # full scan if too few lexical candidates match.
+        if self.fts_available and len(rows) > 200:
             terms = " OR ".join(f'"{t}"' for t in tokenize(query)) or '""'
             try:
                 ids = {r["fact_id"] for r in self.conn.execute(
                     "SELECT fact_id FROM facts_fts WHERE facts_fts MATCH ?", (terms,))}
-                if ids:
-                    rows = [r for r in rows if r["id"] in ids] or rows
+                min_candidates = max(limit * 4, 20)
+                if len(ids) >= min_candidates:
+                    filtered = [r for r in rows if r["id"] in ids]
+                    if filtered:
+                        rows = filtered
             except sqlite3.OperationalError:
                 pass
 
