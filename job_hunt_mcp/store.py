@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sqlite3
+import struct
 import time
 import uuid
 from collections import Counter
@@ -31,6 +32,17 @@ MAX_NAME = 200
 MAX_OBJECT = 500
 MAX_TAGS = 20
 EMBED_DIM = 128
+SCHEMA_VERSION = 2
+_EMBED_STRUCT = struct.Struct(f"<{EMBED_DIM}f")
+_SYNONYMS = {
+    "works_at": "works at job employer company workplace",
+    "located_in": "located lives location city based",
+    "prefers": "prefers preference favourite choice",
+    "uses": "uses tool stack technology",
+    "works_on": "works on project building",
+    "built": "built build project created developed",
+    "role": "role job title profession",
+}
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOP = {"the", "a", "an", "is", "are", "was", "were", "what", "where", "who",
          "when", "does", "do", "did", "of", "in", "on", "at", "to", "for",
@@ -76,6 +88,22 @@ def hashed_embedding(text: str) -> list[float]:
 
 def _cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
+
+
+def _pack_embedding(vec: list[float] | tuple[float, ...]) -> bytes:
+    return _EMBED_STRUCT.pack(*vec)
+
+
+def _unpack_embedding(blob: bytes) -> tuple[float, ...]:
+    return _EMBED_STRUCT.unpack(blob)
+
+
+def _fact_text(subject: str, predicate: str, object_text: str, tags: list[str] | tuple[str, ...]) -> str:
+    return (
+        f"{subject} {predicate.replace('_', ' ')} "
+        f"{_SYNONYMS.get(predicate, '')} {object_text} "
+        f"{' '.join(str(t) for t in tags)}"
+    )
 
 
 def default_db_path() -> Path:
@@ -126,8 +154,12 @@ class MemoryStore:
               id INTEGER PRIMARY KEY AUTOINCREMENT, namespace TEXT,
               action TEXT NOT NULL, target_type TEXT, target_id TEXT,
               source TEXT, detail TEXT, created_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS fact_embeddings(
+              fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
+              embedding BLOB NOT NULL);
             """
         )
+        c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         fts = True
         try:
             c.execute(
@@ -255,6 +287,11 @@ class MemoryStore:
              source, episode_id, float(confidence), json.dumps(tags),
              1 if untrusted else 0),
         )
+        fact_text = _fact_text(subject, predicate, object_text, tags)
+        self.conn.execute(
+            "INSERT INTO fact_embeddings(fact_id,embedding) VALUES(?,?)",
+            (fact_id, _pack_embedding(hashed_embedding(fact_text))),
+        )
         if self.fts_available:
             self.conn.execute(
                 "INSERT INTO facts_fts(fact_id,content) VALUES(?,?)",
@@ -358,19 +395,34 @@ class MemoryStore:
             except sqlite3.OperationalError:
                 pass
 
-        synonyms = {"works_at": "works at job employer company workplace",
-                    "located_in": "located lives location city based",
-                    "prefers": "prefers preference favourite choice",
-                    "uses": "uses tool stack technology",
-                    "works_on": "works on project building",
-                    "built": "built build project created developed",
-                    "role": "role job title profession"}
         docs = []
         for r in rows:
-            text = (f"{r['subject_name']} {r['predicate'].replace('_',' ')} "
-                    f"{synonyms.get(r['predicate'],'')} {r['object_text']} "
-                    f"{' '.join(json.loads(r['tags'] or '[]'))}")
+            tags_list = json.loads(r["tags"] or "[]")
+            text = _fact_text(r["subject_name"], r["predicate"], r["object_text"], tags_list)
             docs.append((r, text, tokenize(text)))
+        # Load cached float32 embeddings in one query; backfill missing rows lazily.
+        emb_rows = self.conn.execute(
+            "SELECT e.fact_id, e.embedding FROM fact_embeddings e "
+            "JOIN facts f ON f.id = e.fact_id "
+            "WHERE f.namespace=? AND f.deleted_at IS NULL"
+            + ("" if include_history else " AND f.valid_to IS NULL"),
+            (namespace,),
+        ).fetchall()
+        emb_cache: dict[str, tuple[float, ...]] = {
+            er["fact_id"]: _unpack_embedding(er["embedding"]) for er in emb_rows
+        }
+        missing_embs: list[tuple[str, bytes]] = []
+        for r, text, _ in docs:
+            if r["id"] not in emb_cache:
+                vec = hashed_embedding(text)
+                emb_cache[r["id"]] = tuple(vec)
+                missing_embs.append((r["id"], _pack_embedding(vec)))
+        if missing_embs:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO fact_embeddings(fact_id,embedding) VALUES(?,?)",
+                missing_embs,
+            )
+            self.conn.commit()
         q_tokens = tokenize(query)
         q_counts = Counter(q_tokens)
         avg_len = sum(len(d[2]) for d in docs) / max(len(docs), 1) or 1.0
@@ -408,7 +460,7 @@ class MemoryStore:
                 denom = tf + 1.5 * (0.25 + 0.75 * len(toks) / avg_len)
                 bm25 += idf * (tf * 2.5 / denom) * min(qf, 2)
             lexical = bm25 / (1.0 + bm25)
-            semantic = max(0.0, _cosine(q_emb, hashed_embedding(text)))
+            semantic = max(0.0, _cosine(q_emb, emb_cache[r["id"]]))
             if r["subject_id"] in seed_subjects or r["object_entity_id"] in seed_objects:
                 graph, hop = 1.0, 1
             elif r["subject_id"] in one_hop_entities or r["object_entity_id"] in one_hop_entities:
