@@ -1,0 +1,6 @@
+{"query": "Who referred me to Qualcomm?", "expected_substr": "Rohan Mehta"}
+{"query": "What is my Qualcomm interview meeting link?", "expected_substr": "meet.google.com/abc-defg-hij"}
+{"query": "What is the Job ID for Qualcomm Senior AI Engineer?", "expected_substr": "QC-8841"}
+{"query": "Qualcomm interview prep notes", "expected_substr": "KV-cache optimization"}
+{"query": "Razorpay Backend Engineer status", "expected_substr": "oa_sent"}
+{"query": "Atlassian Staff Engineer CTC", "expected_substr": "55-65 LPA"}

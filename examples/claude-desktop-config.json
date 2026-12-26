@@ -1,0 +1,13 @@
+{
+  "_comment": "Claude Desktop: Settings > Developer > Edit Config. Uses its own standalone SQLite DB.",
+  "mcpServers": {
+    "job-hunt-memory": {
+      "command": "python",
+      "args": ["-m", "job_hunt_mcp", "serve-mcp"],
+      "cwd": "C:/Users/YOUR_NAME/MCP/job-hunt-mcp",
+      "env": {
+        "JOB_HUNT_DB": "C:/Users/YOUR_NAME/.job-hunt-mcp/memory.db"
+      }
+    }
+  }
+}
